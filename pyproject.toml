@@ -1,6 +1,6 @@
 [project]
 name = "claq"
-version = "0.0.1"
+version = "0.0.2"
 description = "A DSL for program transformation and equivalence checking"
 readme = "README.md"
 license = "MIT"
