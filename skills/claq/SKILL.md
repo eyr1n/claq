@@ -15,6 +15,7 @@ from claq.codegen import compile
 from claq.dataflow import Input, Write, flatten
 from claq.frontend import alloc, buf, instr, parallel, proc, strided, view
 from claq.frontend import f32, f64, i8, i16, i32, i64, u8, u16, u32, u64
+from claq.frontend import exp, pow, select, sqrt
 from claq.ir import Add, And, Div, Eq, Le, Lit, Lt, Mod, Mul, Or, Sub, Var
 from claq.memory import CMemory, CMemoryHeap, CMemoryStack, Memory
 ```
@@ -39,6 +40,8 @@ from claq.memory import CMemory, CMemoryHeap, CMemoryStack, Memory
 
 - **Parameters**: `N: int` (positive `ptrdiff_t`) and `A: buf`, bound at the top of the function with `A = view(A, dims, dtype)` or `A = view(A, dims, dtype, mem)` (positional arguments only; default `CMemory`).
 - **DTypes and casts**: `f32`, `f64`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`. Mixed-dtype expressions require explicit casts such as `i32(a[i])` or `f64(x[i])`.
+- **Selection**: `select(x, v, y, z)` for data-dependent `x < v ? y : z`.
+- **Math functions**: `sqrt(x)`, `exp(x)`, and `pow(x, y)` for `f32` and `f64` (link with `-lm`).
 - **Strided windows**: mark strided axes with `strided(dim)` (for example, `view(C, (strided(MR), NR), f32)`).
 - **Local buffers**: `t = alloc(dims, dtype, mem)` (positional; `mem` may be `CMemoryStack`, `CMemoryHeap`, a custom `Memory` subclass, or omitted/`None` for specifications only).
 - **Custom hardware**: subclass `Memory` (`global_`, `alloc`, `free`, `window`) and define instructions with `@instr(template, global_="")` using `{x}`, `{x_data}`, and `{x_int}`.
@@ -49,6 +52,6 @@ from claq.memory import CMemory, CMemoryHeap, CMemoryStack, Memory
 - **Keep verification fast**: examples like `sgemm_avx2.py` and `jacobi_2d.py` finish in under 1 second. If `check()` takes more than a few tens of seconds, stop and simplify the code (split with `Lemma`, keep loops rolled, or simplify `parallel` loops) instead of waiting.
 - **Keep loops rolled in the IR**: write rolled loops (`for i in range(MR): for jo in range(NR_V):`) and let the C compiler unroll them. Unrolling in the IR creates many statements and slows down `check()`.
 - **Keep `parallel` loops simple**: avoid collapsing 2D loops with `//` and `%` and nested `if/else` inside `parallel`, which slows down data-race checking.
-- **Arithmetic is uninterpreted**: `+`, `-`, `*`, `/`, `min`, `max`, and casts do not assume associativity or `0 + x == x`. For reductions like `C += A * B`, load `C` into the accumulator before the `k` loop rather than starting from `0` and adding `C` at the end.
+- **Arithmetic is uninterpreted**: `+`, `-`, `*`, `/`, `select`, `sqrt`, `exp`, `pow`, and casts do not assume associativity or `0 + x == x`. For reductions like `C += A * B`, load `C` into the accumulator before the `k` loop rather than starting from `0` and adding `C` at the end.
 - **No aliasing in calls**: do not pass the same buffer twice to a single call.
 - **Examples**: see [examples/](https://github.com/eyr1n/claq/tree/main/examples) (`sgemm.py`, `sgemm_avx2.py`, `jacobi_2d.py`, `avx2.py`) for multi-level proofs and SIMD instructions.

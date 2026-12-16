@@ -56,6 +56,22 @@ def strided(n: int, /) -> _Strided:
     raise NotImplementedError
 
 
+def select(x: float, v: float, y: float, z: float, /) -> float:
+    raise NotImplementedError
+
+
+def sqrt(x: float, /) -> float:
+    raise NotImplementedError
+
+
+def exp(x: float, /) -> float:
+    raise NotImplementedError
+
+
+def pow(x: float, y: float, /) -> float:
+    raise NotImplementedError
+
+
 class buf:
     @overload
     def __getitem__(self, idx: int | tuple[int, ...]) -> float: ...
@@ -466,11 +482,25 @@ class _Lower:
                     else f"cast_{dst.name}"
                 )
                 return App(op, (d,)), dst
-            case ast.Call(f, [left, right], []) if self.lookup(f) in (min, max):
-                op = "min" if self.lookup(f) is min else "max"
+            case ast.Call(f, [x, v, y, z], []) if self.lookup(f) is select:
+                dx, dtx = self.data(x, scope, arrays, reserved)
+                dv, dtv = self.data(v, scope, arrays, reserved)
+                dy, dty = self.data(y, scope, arrays, reserved)
+                dz, dtz = self.data(z, scope, arrays, reserved)
+                dt = reduce(_merge_dtype, (dtx, dtv, dty, dtz))
+                return App("select", (dx, dv, dy, dz)), dt
+            case ast.Call(f, [arg], []) if self.lookup(f) is sqrt:
+                d, dt = self.data(arg, scope, arrays, reserved)
+                return App("sqrt", (d,)), _merge_dtype(dt, "float")
+            case ast.Call(f, [arg], []) if self.lookup(f) is exp:
+                d, dt = self.data(arg, scope, arrays, reserved)
+                return App("exp", (d,)), _merge_dtype(dt, "float")
+            case ast.Call(f, [left, right], []) if self.lookup(f) is pow:
                 dl, dtl = self.data(left, scope, arrays, reserved)
                 dr, dtr = self.data(right, scope, arrays, reserved)
-                return App(op, (dl, dr)), _merge_dtype(dtl, dtr)
+                return App("pow", (dl, dr)), _merge_dtype(
+                    _merge_dtype(dtl, dtr), "float"
+                )
             case ast.BinOp(left, op, right):
                 name = {
                     ast.Add: "add",

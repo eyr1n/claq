@@ -53,13 +53,13 @@ _CTYPE: dict[DType, str] = {
 }
 
 _C_PREAMBLE = """\
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #define claq_floor_div(a, c) ((a) / (c) - ((a) % (c) < 0))
 #define claq_floor_mod(a, c) ((a) % (c) + ((a) % (c) < 0) * (c))
-#define claq_min(x, y) ((y) < (x) ? (y) : (x))
-#define claq_max(x, y) ((y) > (x) ? (y) : (x))
+#define claq_select(x, v, y, z) ((x) < (v) ? (y) : (z))
 """
 
 _H_TEMPLATE = """\
@@ -442,8 +442,17 @@ def _data_to_c(
             if dst is None or (len(parts) == 3 and src is None):
                 raise ValueError(f"unsupported op {op!r}")
             return f"(({_CTYPE[dst]})({_data_to_c(arg, src, bufs, pool)}))"
-        case App(op, (lhs, rhs)) if op in ("min", "max"):
-            return f"claq_{op}({_data_to_c(lhs, dtype, bufs, pool)}, {_data_to_c(rhs, dtype, bufs, pool)})"
+        case App("select", (x, v, y, z)):
+            return f"claq_select({_data_to_c(x, dtype, bufs, pool)}, {_data_to_c(v, dtype, bufs, pool)}, {_data_to_c(y, dtype, bufs, pool)}, {_data_to_c(z, dtype, bufs, pool)})"
+        case App("sqrt", (arg,)):
+            fn = "sqrtf" if dtype is DType.f32 else "sqrt"
+            return f"{fn}({_data_to_c(arg, dtype, bufs, pool)})"
+        case App("exp", (arg,)):
+            fn = "expf" if dtype is DType.f32 else "exp"
+            return f"{fn}({_data_to_c(arg, dtype, bufs, pool)})"
+        case App("pow", (lhs, rhs)):
+            fn = "powf" if dtype is DType.f32 else "pow"
+            return f"{fn}({_data_to_c(lhs, dtype, bufs, pool)}, {_data_to_c(rhs, dtype, bufs, pool)})"
         case App(op, (lhs, rhs)) if op in ("add", "sub", "mul", "div"):
             sym = {"add": "+", "sub": "-", "mul": "*", "div": "/"}[op]
             lhs_c = _data_to_c(lhs, dtype, bufs, pool)
