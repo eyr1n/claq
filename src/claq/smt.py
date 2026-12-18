@@ -36,20 +36,22 @@ def atom(name: str, args: list[z3.ArithRef]) -> z3.ExprRef:
 
 def ctrl_to_z3(e: Ctrl, env: SymEnv) -> z3.ArithRef:
     match e:
-        case Var(name):
+        case Var(name) if name in env:
             return env[name]
-        case Lit(v):
+        case Lit(v) if type(v) is int:
             return z3.IntVal(v)
         case Add(a, b):
             return ctrl_to_z3(a, env) + ctrl_to_z3(b, env)
         case Sub(a, b):
             return ctrl_to_z3(a, env) - ctrl_to_z3(b, env)
-        case Mul(c, x):
+        case Mul(c, x) if type(c) is int:
             return c * ctrl_to_z3(x, env)
-        case Div(a, d):
+        case Div(a, d) if type(d) is int:
             return ctrl_to_z3(a, env) / d
-        case Mod(a, d):
+        case Mod(a, d) if type(d) is int:
             return ctrl_to_z3(a, env) % d
+        case _:
+            raise ValueError("invalid control expression")
 
 
 def cond_to_z3(q: Cond, env: SymEnv) -> z3.BoolRef:
@@ -64,16 +66,16 @@ def cond_to_z3(q: Cond, env: SymEnv) -> z3.BoolRef:
             return z3.And(cond_to_z3(a, env), cond_to_z3(b, env))
         case Or(a, b):
             return z3.Or(cond_to_z3(a, env), cond_to_z3(b, env))
+        case _:
+            raise ValueError("invalid condition")
+
+
+def app_to_z3(op: str, args: tuple[z3.ExprRef, ...]) -> z3.ExprRef:
+    return z3.Function(f"op.{op}.{len(args)}", *([DATA] * len(args)), DATA)(*args)
 
 
 def data_to_z3(e: Data, reads: Iterator[z3.ExprRef]) -> z3.ExprRef:
-    return fold_data(
-        e,
-        lambda _: next(reads),
-        lambda op, args: z3.Function(
-            f"op.{op}.{len(args)}", *([DATA] * len(args)), DATA
-        )(*args),
-    )
+    return fold_data(e, lambda _: next(reads), app_to_z3)
 
 
 # ⋀ (x > 0) ∧ ⋀ requires

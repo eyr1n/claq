@@ -9,13 +9,14 @@ from claq.ir import (
     Alloc,
     App,
     Assign,
+    Branch,
     Call,
-    Cond,
     Ctrl,
     Data,
     For,
     Guard,
     If,
+    Input,
     Interval,
     Lit,
     Loop,
@@ -24,10 +25,12 @@ from claq.ir import (
     Stmt,
     Var,
     Window,
+    Write,
     data_reads,
     fold_data,
     subst_cond,
     subst_ctrl,
+    walk_stmts,
 )
 from claq.poly import access_map, aff_to_ctrl, domain_to_isl, set_to_cond
 
@@ -126,27 +129,16 @@ class FlatProc:
     parallel: tuple[tuple[str, range], ...]
 
 
-def _collect_names(stmts: tuple[Stmt, ...]) -> set[str]:
-    out: set[str] = set()
-    for s in stmts:
-        match s:
-            case For(var, _, _, body):
-                out.add(var)
-                out |= _collect_names(body)
-            case If(_, then, orelse):
-                out |= _collect_names(then) | _collect_names(orelse)
-            case Alloc(buf, _, _, _, body):
-                out.add(buf)
-                out |= _collect_names(body)
-    return out
-
-
 # Exo §3.3 Fig. 2 (inline, call_eqv); Feautrier §2.3: sequencing predicate ≺ (2d+1 schedule)
 def flatten(p: Proc, replace: Mapping[Proc, Proc] | None = None) -> FlatProc:
     stmts: list[FlatStmt] = []
     parallel_regions: list[tuple[str, range]] = []
     scopes: dict[str, tuple[str, ...]] = {}
-    used = {*p.sizes, *(b.name for b in p.bufs), *_collect_names(p.body)}
+    used = {*p.sizes, *(b.name for b in p.bufs)}
+    for s in walk_stmts(p.body):
+        match s:
+            case For(name) | Alloc(name):
+                used.add(name)
     allocs, tags = count(), count()
 
     def go(
@@ -210,133 +202,145 @@ def flatten(p: Proc, replace: Mapping[Proc, Proc] | None = None) -> FlatProc:
     return FlatProc(p, tuple(stmts), scopes, tuple(parallel_regions))
 
 
-# Feautrier §2.3, §3.2: operation coordinate (s, a)
-@dataclass(frozen=True)
-class Write:
-    stmt: int
-    at: tuple[Ctrl, ...]
-
-
-# Feautrier §3.2, §4.1: void source ⊥ (initial cell value)
-@dataclass(frozen=True)
-class Input:
-    buf: str
-    idxs: tuple[Ctrl, ...]
-
-
-# Feautrier §3.3.1: quast
-type Case = tuple[Cond | None, Write | Input]
+# Feautrier §3.3.1: QUAST
+type SourceFunction = Write | Input | Branch[SourceFunction]
 
 
 @dataclass(frozen=True)
-class Dataflow:
+class SourceFunctions:
     flat: FlatProc
-    reads: Mapping[tuple[int, int], tuple[Case, ...]]
-    outputs: Mapping[str, tuple[tuple[str, ...], tuple[Case, ...]]]
+    sources: Mapping[tuple[int, int], SourceFunction | None]
+    output_sources: Mapping[str, tuple[tuple[str, ...], SourceFunction | None]]
 
 
-# Feautrier §3.2 eq. (8)-(13), §4.3; Halide TV §4.5 (lexmax):
-# S(t, b) = max_≺ { (s, a) | f_s(a) = g_t(b) ∧ (s, a) ≺ (t, b) ∧ a ∈ D(s) } ∪ { ⊥ }
-def analyze(p: Proc, replace: Mapping[Proc, Proc] | None = None) -> Dataflow:
-    flat = flatten(p, replace)
-    used = set(p.sizes)
-    out_vars = {
-        b.name: tuple(_fresh(f"out_{j}", d, used) for d in range(len(b.dims)))
-        for j, b in enumerate(p.bufs)
+@dataclass(frozen=True)
+class _AccessRelations:
+    writes: isl.UnionMap
+    reads: isl.UnionMap
+    schedule: isl.UnionMap
+    sinks: Mapping[str, tuple[isl.Set, Input]]
+    output_vars: Mapping[str, tuple[str, ...]]
+
+
+def build_access_relations(flat: FlatProc) -> _AccessRelations:
+    proc = flat.proc
+    used = set(proc.sizes)
+    output_vars = {
+        buf.name: tuple(_fresh(f"out_{j}", dim, used) for dim in range(len(buf.dims)))
+        for j, buf in enumerate(proc.bufs)
     }
 
     def cell(buf: str, idxs: tuple[Ctrl, ...]) -> tuple[Ctrl, ...]:
         return (*map(Var, flat.scopes.get(buf, ())), *idxs)
 
-    def umap(m: isl.Map) -> isl.UnionMap:
-        return isl.UnionMap.from_map(m)
+    depth = max((len(stmt.schedule) for stmt in flat.stmts), default=1)
+    writes = reads = schedule = isl.UnionMap("{ }")
+    sinks: dict[str, tuple[isl.Set, Input]] = {}
 
-    depth = max((len(s.schedule) for s in flat.stmts), default=1)
-    writes = sinks = sched = isl.UnionMap("{ }")
-    sink_domain: dict[str, isl.Set] = {}
+    def add_read(
+        name: str, domain: isl.Set, inp: Input, time: tuple[Ctrl, ...]
+    ) -> None:
+        nonlocal reads, schedule
+        domain = domain.set_tuple_name(name)
+        sinks[name] = (domain, inp)
+        access = access_map(domain, cell(inp.buf, inp.idxs), f"A_{inp.buf}")
+        reads = reads.union(isl.UnionMap.from_map(access))
+        schedule = schedule.union(isl.UnionMap.from_map(access_map(domain, time, None)))
 
-    for n, s in enumerate(flat.stmts):
-        times: list[Ctrl] = [
-            Var(x) if isinstance(x, str) else Lit(x) for x in s.schedule
-        ]
-        times += [Lit(0)] * (depth - len(times))
-        dom = domain_to_isl(p, s.loops, s.guards)
-        here = dom.set_tuple_name(f"S{n}")
-        writes = writes.union(
-            umap(access_map(here, cell(s.stmt.buf, s.stmt.idxs), f"A_{s.stmt.buf}"))
+    for stmt_id, stmt in enumerate(flat.stmts):
+        time = tuple(Var(x) if isinstance(x, str) else Lit(x) for x in stmt.schedule)
+        time += (Lit(0),) * (depth - len(time))
+        domain = domain_to_isl(proc, stmt.loops, stmt.guards)
+        write_domain = domain.set_tuple_name(f"S{stmt_id}")
+        assignment = stmt.stmt
+        access = access_map(
+            write_domain, cell(assignment.buf, assignment.idxs), f"A_{assignment.buf}"
         )
-        # (t, b, read) ≺ (t, b, write)
-        sched = sched.union(umap(access_map(here, (*times, Lit(1)), None)))
-        for k, r in enumerate(data_reads(s.stmt.rhs)):
-            name = f"R{n}_{k}"
-            sink_domain[name] = dom.set_tuple_name(name)
-            sinks = sinks.union(
-                umap(access_map(sink_domain[name], cell(r.buf, r.idxs), f"A_{r.buf}"))
-            )
-            sched = sched.union(
-                umap(access_map(sink_domain[name], (*times, Lit(0)), None))
+        writes = writes.union(isl.UnionMap.from_map(access))
+        write_time = access_map(write_domain, (*time, Lit(1)), None)
+        schedule = schedule.union(isl.UnionMap.from_map(write_time))
+        for read_id, read in enumerate(data_reads(assignment.rhs)):
+            add_read(
+                f"R{stmt_id}_{read_id}",
+                domain,
+                Input(read.buf, read.idxs),
+                (*time, Lit(0)),
             )
 
     # Feautrier §4.3: output statements (∀ (s, a). (s, a) ≺ end)
-    last = 1 + max((int(s.schedule[0]) for s in flat.stmts), default=0)
-    end_time = (Lit(last), *([Lit(0)] * depth))
-    for j, b in enumerate(p.bufs):
-        name = f"E{j}"
-        vs = out_vars[b.name]
-        whole = tuple((v, Lit(0), d) for v, d in zip(vs, b.dims, strict=True))
-        sink_domain[name] = domain_to_isl(p, whole, ()).set_tuple_name(name)
-        sinks = sinks.union(
-            umap(access_map(sink_domain[name], tuple(map(Var, vs)), f"A_{b.name}"))
-        )
-        sched = sched.union(umap(access_map(sink_domain[name], end_time, None)))
+    last = 1 + max((int(stmt.schedule[0]) for stmt in flat.stmts), default=0)
+    exit_time = (Lit(last),) + (Lit(0),) * depth
+    for j, buf in enumerate(proc.bufs):
+        coords = output_vars[buf.name]
+        whole = tuple((v, Lit(0), d) for v, d in zip(coords, buf.dims, strict=True))
+        inp = Input(buf.name, tuple(map(Var, coords)))
+        add_read(f"E{j}", domain_to_isl(proc, whole, ()), inp, exit_time)
 
-    flow = (
-        isl.UnionAccessInfo.from_sink(sinks)
-        .set_must_source(writes)
-        .set_schedule_map(sched)
-        .compute_flow()
-    )
+    return _AccessRelations(writes, reads, schedule, sinks, output_vars)
+
+
+def extract_source_functions(
+    flat: FlatProc, accesses: _AccessRelations, flow: isl.UnionFlow
+) -> SourceFunctions:
     sourced: list[isl.Map] = []
     flow.get_must_dependence().reverse().foreach_map(sourced.append)
     unsourced: list[isl.Map] = []
     flow.get_must_no_source().foreach_map(unsourced.append)
 
-    found: dict[str, list[Case]] = {name: [] for name in sink_domain}
-    for m in sourced:
-        sink = m.get_tuple_name(isl.dim_type.in_)
-        writer = int(m.get_tuple_name(isl.dim_type.out)[1:])
+    found: dict[str, list[tuple[isl.Set, Write | Input]]] = {
+        name: [] for name in accesses.sinks
+    }
+    for relation in sourced:
+        sink = relation.get_tuple_name(isl.dim_type.in_)
+        writer = int(relation.get_tuple_name(isl.dim_type.out)[1:])
         pieces: list[tuple[isl.Set, isl.MultiAff]] = []
-        m.as_pw_multi_aff().foreach_piece(lambda w, a, ps=pieces: ps.append((w, a)))
+        relation.as_pw_multi_aff().foreach_piece(
+            lambda w, a, ps=pieces: ps.append((w, a))
+        )
         for where, at in pieces:
             point = tuple(
                 aff_to_ctrl(at.get_aff(d)) for d in range(at.dim(isl.dim_type.out))
             )
-            cond = set_to_cond(where.coalesce().gist(sink_domain[sink]))
-            found[sink].append((cond, Write(writer, point)))
+            found[sink].append((where, Write(writer, point)))
 
-    for m in unsourced:
-        sink = m.get_tuple_name(isl.dim_type.in_)
-        cond = set_to_cond(m.domain().coalesce().gist(sink_domain[sink]))
-        if sink.startswith("E"):
-            b_name = p.bufs[int(sink[1:])].name
-            found[sink].append((cond, Input(b_name, tuple(map(Var, out_vars[b_name])))))
-        else:
-            n, k = map(int, sink[1:].split("_"))
-            r = data_reads(flat.stmts[n].stmt.rhs)[k]
-            found[sink].append((cond, Input(r.buf, r.idxs)))
+    for relation in unsourced:
+        sink = relation.get_tuple_name(isl.dim_type.in_)
+        _, initial = accesses.sinks[sink]
+        found[sink].append((relation.domain(), initial))
 
-    def make_cases(sink: str) -> tuple[Case, ...]:
-        out = sorted(found[sink], key=lambda c: isinstance(c[1], Input))
-        if out:
-            out[-1] = (None, out[-1][1])
-        return tuple(out)
+    def quast(sink: str) -> SourceFunction | None:
+        domain, _ = accesses.sinks[sink]
+        pieces = found[sink]
+        if not pieces and domain.is_empty():
+            return None
+        tree: SourceFunction = pieces[-1][1]
+        for where, leaf in reversed(pieces[:-1]):
+            tree = Branch(set_to_cond(where.coalesce().gist(domain)), leaf, tree)
+        return tree
 
-    reads = {
-        (n, k): make_cases(f"R{n}_{k}")
-        for n, s in enumerate(flat.stmts)
-        for k in range(len(data_reads(s.stmt.rhs)))
+    sources = {
+        (stmt_id, read_id): quast(f"R{stmt_id}_{read_id}")
+        for stmt_id, stmt in enumerate(flat.stmts)
+        for read_id, _ in enumerate(data_reads(stmt.stmt.rhs))
     }
-    outputs = {
-        b.name: (out_vars[b.name], make_cases(f"E{j}")) for j, b in enumerate(p.bufs)
+    output_sources = {
+        buf.name: (accesses.output_vars[buf.name], quast(f"E{j}"))
+        for j, buf in enumerate(flat.proc.bufs)
     }
-    return Dataflow(flat, reads, outputs)
+    return SourceFunctions(flat, sources, output_sources)
+
+
+# Feautrier §3.2 eq. (8)-(13), §4.3; Halide TV §4.5 (lexmax):
+# S(t, b) = max_≺ ({ (s, a) | f_s(a) = g_t(b) ∧ (s, a) ≺ (t, b) ∧ a ∈ D(s) } ∪ { ⊥ })
+def compute_source_functions(
+    proc: Proc, replace: Mapping[Proc, Proc] | None = None
+) -> SourceFunctions:
+    flat = flatten(proc, replace)
+    accesses = build_access_relations(flat)
+    flow = (
+        isl.UnionAccessInfo.from_sink(accesses.reads)
+        .set_must_source(accesses.writes)
+        .set_schedule_map(accesses.schedule)
+        .compute_flow()
+    )
+    return extract_source_functions(flat, accesses, flow)

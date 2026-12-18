@@ -134,12 +134,6 @@ def prove_isl(where: str, premise: isl.Set, goal: isl.Set) -> None:
         raise ValueError(f"{where}: {bad.sample_point()}")
 
 
-def _sum_terms(terms: list[Ctrl], const: int) -> Ctrl:
-    if const or not terms:
-        terms = [*terms, Lit(const)]
-    return reduce(Add, terms)
-
-
 # Feautrier §3.3.1: isl.Aff → quasi-affine form
 def aff_to_ctrl(a: isl.Aff) -> Ctrl:
     den = a.get_denominator_val()
@@ -156,36 +150,24 @@ def aff_to_ctrl(a: isl.Aff) -> Ctrl:
         if c:
             div = aff_to_ctrl(a.get_div(j))
             terms.append(div if c == 1 else Mul(c, div))
-    num = _sum_terms(terms, a.get_constant_val().mul(den).to_python())
+    const = a.get_constant_val().mul(den).to_python()
+    if const or not terms:
+        terms.append(Lit(const))
+    num = reduce(Add, terms)
     d = den.to_python()
     return num if d == 1 else Div(num, d)
 
 
-def _constraint_to_cond(c: isl.Constraint) -> Cond:
-    terms: list[Ctrl] = []
-    for t in (isl.dim_type.param, isl.dim_type.set):
-        for j in range(c.dim(t)):
-            k = c.get_coefficient_val(t, j).to_python()
-            if k:
-                name = c.get_dim_name(t, j)
-                assert name is not None
-                terms.append(Var(name) if k == 1 else Mul(k, Var(name)))
-    for j in range(c.dim(isl.dim_type.div)):
-        k = c.get_coefficient_val(isl.dim_type.div, j).to_python()
-        if k:
-            div = aff_to_ctrl(c.get_div(j))
-            terms.append(div if k == 1 else Mul(k, div))
-    e = _sum_terms(terms, c.get_constant_val().to_python())
-    return Eq(e, Lit(0)) if c.is_equality() else Le(Lit(0), e)
-
-
 # Feautrier §3.3.1: isl.Set → ⋁ ⋀ (e = 0 | 0 ≤ e)
-def set_to_cond(s: isl.Set) -> Cond | None:
+def set_to_cond(s: isl.Set) -> Cond:
     disjuncts: list[Cond] = []
     for b in s.compute_divs().get_basic_sets():
-        parts = [_constraint_to_cond(c) for c in b.get_constraints()]
+        parts: list[Cond] = []
+        for c in b.get_constraints():
+            e = aff_to_ctrl(c.get_aff())
+            parts.append(Eq(e, Lit(0)) if c.is_equality() else Le(Lit(0), e))
         if not parts:
-            return None
+            return Eq(Lit(0), Lit(0))
         disjuncts.append(reduce(And, parts))
     if not disjuncts:
         return Lt(Lit(0), Lit(0))

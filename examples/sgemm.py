@@ -4,9 +4,8 @@ from pathlib import Path
 
 from claq.check import Lemma, Proof, check
 from claq.codegen import compile
-from claq.dataflow import Write
 from claq.frontend import buf, f32, parallel, proc, strided, view
-from claq.ir import Add, Div, Mul, Var
+from claq.ir import Add, Div, Mul, Var, Write
 
 MC = 320
 KC = 256

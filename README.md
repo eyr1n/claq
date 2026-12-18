@@ -76,7 +76,7 @@ When `Proof.lemmas` is given, Claq checks each lemma separately and replaces hel
 
 ### Equivalence checking
 
-Claq checks equivalence between `P` and `Q` by induction in `QF_UFLIA` (uninterpreted functions and linear integer arithmetic). `Proof.claims` maps each cyclic write in `Q` to the corresponding write in `P`, and non-cyclic writes are unfolded automatically. Arithmetic operations are treated as uninterpreted functions, so equivalence also holds for floating-point arithmetic.
+Claq checks equivalence between `P` and `Q` by induction in `QF_UFLIA` (uninterpreted functions and linear integer arithmetic). `Proof.claims` assigns a prophetic expression to every flattened write in `Q`. Claq checks each assignment against its prophecy and compares the final values of all argument cells.
 
 ## Related works
 

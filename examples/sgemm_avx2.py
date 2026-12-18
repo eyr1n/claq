@@ -12,9 +12,8 @@ from avx2 import (
 
 from claq.check import Lemma, Proof, check
 from claq.codegen import compile
-from claq.dataflow import Write
 from claq.frontend import alloc, buf, f32, parallel, proc, strided, view
-from claq.ir import Add, Div, Mul, Var
+from claq.ir import Add, Div, Input, Lit, Mul, Sub, Var, Write
 from claq.memory import CMemoryHeap
 
 VEC = 8
@@ -189,22 +188,36 @@ def sgemm_avx2(M: int, N: int, K: int, A: buf, B: buf, C: buf):
 M, N, K = map(Var, ("M", "N", "K"))
 i, k, io, ii, jo, ko = map(Var, ("i", "k", "io", "ii", "jo", "ko"))
 
-microkernel_proof = Proof({3: Write(0, (i, Add(Mul(VEC, jo), Var("i_3")), k))})
+microkernel_proof = Proof(
+    {
+        0: Input("C", (i, Add(Mul(VEC, jo), Var("i_0")))),
+        1: Input("B", (k, Add(Mul(VEC, jo), Var("i_1")))),
+        2: Input("A", (k, i)),
+        3: Write(0, (i, Add(Mul(VEC, jo), Var("i_3")), k)),
+        4: Write(0, (i, Add(Mul(VEC, jo), Var("i_4")), Sub(K, Lit(1)))),
+    }
+)
+
+row = Add(Mul(MC, io), Mul(MR, ii))
+tail_row = Add(Mul(MC, Div(M, MC)), Mul(MR, ii))
 
 panel_proof = Proof(
     claims={
+        0: Input("B", (k, Add(Mul(NR, jo), Var("ji")))),
+        1: Input("A", (Add(row, Var("ir")), k)),
         2: Write(
             0,
             (
-                Add(Add(Mul(MC, io), Mul(MR, ii)), Var("i_0")),
+                Add(row, Var("i_0")),
                 Add(Mul(NR, jo), Var("j_0")),
                 Var("k_0"),
             ),
         ),
+        3: Input("A", (Add(tail_row, Var("ir")), k)),
         4: Write(
             0,
             (
-                Add(Add(Mul(MC, Div(M, MC)), Mul(MR, ii)), Var("i_1")),
+                Add(tail_row, Var("i_1")),
                 Add(Mul(NR, jo), Var("j_1")),
                 Var("k_1"),
             ),

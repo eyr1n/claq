@@ -31,6 +31,7 @@ from claq.ir import (
     Window,
     ctrl_vars,
     eval_ctrl,
+    walk_stmts,
 )
 from claq.memory import CMemory, Memory
 
@@ -83,22 +84,32 @@ def compile(proc: Proc, name: str | None = None) -> tuple[str, str]:
     if proc.instr is not None:
         raise ValueError(f"cannot compile instruction {proc.name!r}")
     top = proc.name if name is None else name
-    hidden = _static_procs(proc, top)
-    names = {proc: top, **hidden}
-    every = [(top, proc), *((n, p) for p, n in hidden.items())]
+    names = {proc: top}
+    todo = deque([proc])
+    calls: list[Proc] = []
+    memories: dict[type[Memory], None] = {}
+    while todo:
+        for s in walk_stmts(todo.popleft().body):
+            match s:
+                case Alloc(buf, _, _, mem):
+                    if mem is None:
+                        raise ValueError(f"unplaced buffer {buf!r}")
+                    memories[mem] = None
+                case Call(p):
+                    calls.append(p)
+                    if p.instr is not None or p in names:
+                        continue
+                    if p.name in names.values():
+                        raise ValueError(f"duplicate procedure {p.name!r}")
+                    names[p] = p.name
+                    todo.append(p)
 
-    all_called = [
-        q for _, p in every for s in p.body for q in _stmt_calls(s, include_instr=True)
-    ]
-    memories = dict.fromkeys(
-        m for _, p in every for s in p.body for m in _stmt_memories(s)
-    )
     pool = {CMemory: CMemory(), **{m: m() for m in memories}}
     globals_ = dict.fromkeys(
         g
         for g in (
             *(inst.global_ for inst in pool.values()),
-            *(q.global_ for q in all_called),
+            *(q.global_ for q in calls),
         )
         if g
     )
@@ -108,7 +119,7 @@ def compile(proc: Proc, name: str | None = None) -> tuple[str, str]:
         parts.append(includes + "\n")
 
     wins: dict[tuple[int, DType, bool], None] = {}
-    for p in (*(p for _, p in every), *all_called):
+    for p in dict.fromkeys((*names, *calls)):
         written = _writes(p.body)
         for b in p.bufs:
             if any(b.strided):
@@ -117,12 +128,14 @@ def compile(proc: Proc, name: str | None = None) -> tuple[str, str]:
     if win_defs:
         parts.append("\n".join(win_defs))
 
-    declared = [f"static {_signature(n, p)};" for p, n in hidden.items()]
+    declared = [
+        f"static {_signature(n, p)};" for p, n in names.items() if p is not proc
+    ]
     if declared:
         parts.append("\n".join(declared) + "\n")
 
-    for n, p in every:
-        head = f"{'static ' if p in hidden else ''}{_signature(n, p)}"
+    for p, n in names.items():
+        head = f"{'static ' if p is not proc else ''}{_signature(n, p)}"
         bufs: _Bufs = {b.name: (b.dims, b.dtype, CMemory, b.strided) for b in p.bufs}
         body = [
             f"    {line}" for s in p.body for line in _stmt_to_c(s, bufs, names, pool)
@@ -133,48 +146,12 @@ def compile(proc: Proc, name: str | None = None) -> tuple[str, str]:
     return "\n".join(parts), _H_TEMPLATE.format(decls="\n".join(h_parts))
 
 
-def _static_procs(proc: Proc, top: str) -> dict[Proc, str]:
-    out: dict[Proc, str] = {}
-    todo = deque(q for s in proc.body for q in _stmt_calls(s, include_instr=False))
-    while todo:
-        p = todo.popleft()
-        if p is proc or p in out:
-            continue
-        if p.name == top or p.name in out.values():
-            raise ValueError(f"duplicate procedure {p.name!r}")
-        out[p] = p.name
-        todo.extend(q for s in p.body for q in _stmt_calls(s, include_instr=False))
-    return out
-
-
-def _stmt_calls(s: Stmt, *, include_instr: bool) -> list[Proc]:
-    match s:
-        case Assign():
-            return []
-        case For(_, _, _, body) | Alloc(_, _, _, _, body):
-            return [
-                q for t in body for q in _stmt_calls(t, include_instr=include_instr)
-            ]
-        case If(_, then, orelse):
-            return [
-                q
-                for t in (*then, *orelse)
-                for q in _stmt_calls(t, include_instr=include_instr)
-            ]
-        case Call(p):
-            return [p] if include_instr or p.instr is None else []
-
-
 def _writes(body: tuple[Stmt, ...]) -> frozenset[str]:
     out: set[str] = set()
-    for s in body:
+    for s in walk_stmts(body):
         match s:
             case Assign(buf):
                 out.add(buf)
-            case For(_, _, _, inner) | Alloc(_, _, _, _, inner):
-                out |= _writes(inner)
-            case If(_, then, orelse):
-                out |= _writes(then) | _writes(orelse)
             case Call(p, args):
                 inner = _writes(p.body)
                 out.update(
@@ -185,20 +162,6 @@ def _writes(body: tuple[Stmt, ...]) -> frozenset[str]:
                     and param.name in inner
                 )
     return frozenset(out)
-
-
-def _stmt_memories(s: Stmt) -> list[type[Memory]]:
-    match s:
-        case Assign() | Call():
-            return []
-        case For(_, _, _, body):
-            return [m for t in body for m in _stmt_memories(t)]
-        case If(_, then, orelse):
-            return [m for t in (*then, *orelse) for m in _stmt_memories(t)]
-        case Alloc(buf, _, _, mem, body):
-            if mem is None:
-                raise ValueError(f"unplaced buffer {buf!r}")
-            return [mem, *(m for t in body for m in _stmt_memories(t))]
 
 
 def _win_name(rank: int, dtype: DType, read_only: bool) -> str:

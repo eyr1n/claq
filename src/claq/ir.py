@@ -1,6 +1,7 @@
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum, auto
+from typing import Final
 
 from claq.memory import Memory
 
@@ -105,7 +106,20 @@ class Or:
     rhs: Cond
 
 
-type Data = Read | App
+@dataclass(frozen=True)
+class Write:
+    stmt: int
+    at: tuple[Ctrl, ...]
+
+
+@dataclass(frozen=True)
+class Input:
+    buf: str
+    idxs: tuple[Ctrl, ...]
+
+
+type Data = Read | App[Data]
+type Prophecy = Input | Write | App[Prophecy] | Branch[Prophecy]
 
 
 @dataclass(frozen=True)
@@ -115,9 +129,16 @@ class Read:
 
 
 @dataclass(frozen=True)
-class App:
+class App[T]:
     op: str
-    args: tuple[Data, ...]
+    args: Final[tuple[T, ...]]
+
+
+@dataclass(frozen=True)
+class Branch[T]:
+    cond: Final[Cond]
+    then: Final[T]
+    orelse: Final[T]
 
 
 type Stmt = Assign | For | If | Alloc | Call
@@ -205,6 +226,17 @@ class Proc[**P = ...]:
 
 type Loop = tuple[str, Ctrl, Ctrl]
 type Guard = tuple[Cond, bool]
+
+
+def walk_stmts(body: tuple[Stmt, ...]) -> Iterator[Stmt]:
+    for s in body:
+        yield s
+        match s:
+            case For(_, _, _, inner) | Alloc(_, _, _, _, inner):
+                yield from walk_stmts(inner)
+            case If(_, then, orelse):
+                yield from walk_stmts(then)
+                yield from walk_stmts(orelse)
 
 
 def eval_ctrl(e: Ctrl, env: Mapping[str, int]) -> int:

@@ -259,7 +259,7 @@ class _Lower:
                 case ast.Assign([ast.Name(name)], ast.Call(f, args, [])) if (
                     self.lookup(f) is alloc
                 ):
-                    if name in scope or name in arrays or name in reserved:
+                    if name in scope or name in reserved:
                         raise ValueError(f"duplicate name {name!r}")
                     dtype, dims, _, mem = self.parse_spec(
                         args, scope, allow_strided=False
@@ -284,16 +284,15 @@ class _Lower:
         reserved: frozenset[str],
     ) -> Stmt:
         match s:
-            case ast.Assign([ast.Subscript() as target], value):
+            case ast.Assign([ast.Subscript() as target], value) | ast.AugAssign(
+                ast.Subscript() as target, ast.Add(), value
+            ):
                 at = self.read(target, scope, arrays)
                 rhs, dt = self.data(value, scope, arrays, reserved)
                 _merge_dtype(dt, arrays[at.buf][0])
+                if isinstance(s, ast.AugAssign):
+                    rhs = App("add", (at, rhs))
                 return Assign(at.buf, at.idxs, rhs)
-            case ast.AugAssign(ast.Subscript() as target, ast.Add(), value):
-                at = self.read(target, scope, arrays)
-                rhs, dt = self.data(value, scope, arrays, reserved)
-                _merge_dtype(dt, arrays[at.buf][0])
-                return Assign(at.buf, at.idxs, App("add", (at, rhs)))
             case ast.For(ast.Name(var), it, body, []):
                 is_par = False
                 match it:
@@ -307,7 +306,7 @@ class _Lower:
                     and not it.keywords
                 ):
                     raise SyntaxError("unsupported for target")
-                if var in scope or var in arrays or var in reserved:
+                if var in scope or var in reserved:
                     raise ValueError(f"duplicate name {var!r}")
                 match [self.ctrl(a, scope) for a in it.args]:
                     case [hi]:
@@ -458,9 +457,7 @@ class _Lower:
             case ast.Constant(int() | float() as v) if type(v) is not bool:
                 lit = App("neg", (App(str(-v), ()),)) if v < 0 else App(str(v), ())
                 return lit, ("float" if type(v) is float else None)
-            case ast.Name(name) if (
-                name not in scope and name not in arrays and name not in reserved
-            ):
+            case ast.Name(name) if name not in scope and name not in reserved:
                 v = self.lookup(e)
                 if type(v) in (int, float):
                     lit = App("neg", (App(str(-v), ()),)) if v < 0 else App(str(v), ())

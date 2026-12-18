@@ -4,9 +4,8 @@ from pathlib import Path
 
 from claq.check import Proof, check
 from claq.codegen import compile
-from claq.dataflow import Write
 from claq.frontend import alloc, buf, f64, parallel, proc, view
-from claq.ir import Add, Div, Lit, Mul, Sub, Var
+from claq.ir import Add, And, Branch, Div, Input, Lit, Lt, Mul, Sub, Var, Write
 from claq.memory import CMemoryHeap
 
 TB = 3
@@ -132,11 +131,24 @@ tsteps, to, ty, tx, s, t, i, j = map(
 gi = Sub(Add(i, Mul(TILE, ty)), Lit(HALO))
 gj = Sub(Add(j, Mul(TILE, tx)), Lit(HALO))
 t_tail = Add(Mul(TB, Div(tsteps, TB)), t)
+last = Add(Mul(TB, to), Lit(TB - 1))
+tile_i, tile_j = Add(i, Mul(TILE, ty)), Add(j, Mul(TILE, tx))
+edge = Sub(Var("n"), Lit(1))
+interior = And(And(Lt(Lit(0), gi), Lt(gi, edge)), And(Lt(Lit(0), gj), Lt(gj, edge)))
 proof = Proof(
     {
+        0: Branch(
+            And(Lt(Lit(0), to), interior),
+            Write(1, (Sub(Mul(TB, to), Lit(1)), gi, gj)),
+            Input("A", (gi, gj)),
+        ),
+        1: Input("B", (gi, gj)),
         2: Write(0, (Add(Mul(TB, to), s), gi, gj)),
+        3: Input("A", (gi, gj)),
         4: Write(1, (Add(Mul(TB, to), s), gi, gj)),
-        7: Write(1, (Add(Mul(TB, to), Lit(TB - 1)), i, j)),
+        5: Write(0, (last, tile_i, tile_j)),
+        6: Write(1, (last, tile_i, tile_j)),
+        7: Write(1, (last, i, j)),
         8: Write(0, (t_tail, i, j)),
         9: Write(1, (t_tail, i, j)),
     }

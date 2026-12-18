@@ -2,9 +2,8 @@ import pytest
 
 from claq.check import Lemma, Proof, check
 from claq.codegen import compile
-from claq.dataflow import Write
 from claq.frontend import alloc, buf, f32, i8, i32, parallel, proc, u8, view
-from claq.ir import Add, Eq, Lit, Mul, Sub, Var
+from claq.ir import Add, App, Branch, Eq, Input, Lit, Lt, Mul, Sub, Var, Write
 
 
 def test_oob_read():
@@ -16,7 +15,7 @@ def test_oob_read():
             y[i] = x[i + 1]
 
     with pytest.raises(ValueError):
-        check(bad, bad)
+        check(bad, bad, Proof({0: Write(0, (Var("i"),))}))
 
 
 def test_oob_write():
@@ -28,7 +27,7 @@ def test_oob_write():
             y[i + 1] = x[i]
 
     with pytest.raises(ValueError):
-        check(bad, bad)
+        check(bad, bad, Proof({0: Write(0, (Var("i"),))}))
 
 
 def test_call_requires_fail():
@@ -45,7 +44,7 @@ def test_call_requires_fail():
         callee(N, x[0:N])
 
     with pytest.raises(ValueError):
-        check(caller, caller)
+        check(caller, caller, Proof({0: Write(0, (Var("i_0"),))}))
 
 
 def test_window_oob_fail():
@@ -61,7 +60,7 @@ def test_window_oob_fail():
         callee(N + 1, x[0 : N + 1])
 
     with pytest.raises(ValueError):
-        check(caller, caller)
+        check(caller, caller, Proof({0: Write(0, (Var("i_0"),))}))
 
 
 def test_aliasing_fail():
@@ -78,7 +77,7 @@ def test_aliasing_fail():
         callee(N, x[0:N], x[0:N])
 
     with pytest.raises(ValueError):
-        check(caller, caller)
+        check(caller, caller, Proof({0: Write(0, (Var("i_0"),))}))
 
 
 def test_parallel_ok():
@@ -96,7 +95,7 @@ def test_parallel_ok():
         for i in parallel(range(N)):
             y[i] = x[i] * 2.0
 
-    check(spec, impl)
+    check(spec, impl, Proof({0: Write(0, (Var("i"),))}))
 
 
 def test_parallel_race_raw():
@@ -135,7 +134,7 @@ def test_parallel_race_waw():
         check(spec, impl, Proof({0: Write(0, (Var("i"),))}))
 
 
-def test_non_recursive_no_proof():
+def test_fused_prophecy():
     @proc
     def spec(N: int, x: buf, y: buf):
         x = view(x, (N,), f32)
@@ -156,7 +155,10 @@ def test_non_recursive_no_proof():
             for ii in range(4):
                 y[4 * io + ii] = (x[4 * io + ii] + 1.0) * 2.0
 
-    check(spec, impl)
+    at = Add(Mul(4, Var("io")), Var("ii"))
+    with pytest.raises(ValueError):
+        check(spec, impl, Proof({0: Write(1, (at,))}))
+    check(spec, impl, Proof({0: App("mul", (Write(0, (at,)), App("2.0", ())))}))
 
 
 def test_wrong_output_fail():
@@ -174,8 +176,9 @@ def test_wrong_output_fail():
         for i in range(N):
             y[i] = x[i] + 2.0
 
+    i = Var("i")
     with pytest.raises(ValueError):
-        check(spec, impl)
+        check(spec, impl, Proof({0: App("add", (Input("x", (i,)), App("2.0", ())))}))
 
 
 def test_uninit_local_fail():
@@ -187,7 +190,7 @@ def test_uninit_local_fail():
             y[i] = t[i]
 
     with pytest.raises(ValueError):
-        check(bad, bad)
+        check(bad, bad, Proof({0: Write(0, (Var("i"),))}))
 
 
 def test_no_algebraic_reassoc():
@@ -210,7 +213,7 @@ def test_no_algebraic_reassoc():
             out[i] = a[i] + (b[i] + c[i])
 
     with pytest.raises(ValueError):
-        check(spec, impl)
+        check(spec, impl, Proof({0: Write(0, (Var("i"),))}))
 
 
 def test_dtype_mismatch_fail():
@@ -250,7 +253,8 @@ def test_cast():
         for i in parallel(range(N)):
             c[i] = i32(a[i]) * i32(b[i])
 
-    check(spec, impl)
+    i = Var("i")
+    check(spec, impl, Proof({0: Write(0, (i,))}))
     c_src, _ = compile(impl)
     assert "(int32_t)" in c_src
 
@@ -271,7 +275,11 @@ def test_cast():
             y[i] = i32(t[i])
 
     with pytest.raises(ValueError):
-        check(copy, roundtrip)
+        check(
+            copy,
+            roundtrip,
+            Proof({0: App("cast_i32_u8", (Input("x", (i,)),)), 1: Write(0, (i,))}),
+        )
 
 
 def test_reduction_prophecy():
@@ -336,32 +344,32 @@ def test_conditional_prophecy():
                 a[i] = b[i]
 
     N, t, i = map(Var, ("N", "t", "i"))
+    last = Eq(i, Sub(N, Lit(1)))
+    claims = {1: Write(2, (t, i)), 2: Write(3, (t, i))}
+    boundary = Branch(last, Write(1, (t,)), Write(0, (t,)))
+    check(spec, impl, Proof({0: boundary, **claims}))
     with pytest.raises(ValueError):
         check(
             spec,
             impl,
-            Proof(
-                {
-                    0: ((Eq(i, Lit(0)), Write(0, (t,))),),
-                    1: Write(2, (t, i)),
-                    2: Write(3, (t, i)),
-                }
-            ),
+            Proof({0: Branch(last, Write(1, (t,)), Write(1, (t,))), **claims}),
         )
-    check(
-        spec,
-        impl,
-        Proof(
-            {
-                0: (
-                    (Eq(i, Sub(N, Lit(1))), Write(1, (t,))),
-                    (None, Write(0, (t,))),
-                ),
-                1: Write(2, (t, i)),
-                2: Write(3, (t, i)),
-            }
-        ),
-    )
+
+
+def test_empty_domain():
+    @proc
+    def empty(N: int, x: buf, y: buf):
+        x = view(x, (0,), f32)
+        y = view(y, (N,), f32)
+        if N == 0:
+            y[0] = x[0]
+        for i in range(N):
+            y[i] = 0.0
+
+    i = Var("i")
+    check(empty, empty, Proof({0: Write(0, ()), 1: Write(1, (i,))}))
+    with pytest.raises(ValueError):
+        check(empty, empty, Proof({0: Write(0, ()), 1: Write(0, ())}))
 
 
 def test_lemma_ok_and_bad_fail():
@@ -405,14 +413,55 @@ def test_lemma_ok_and_bad_fail():
         y = view(y, (N,), f32)
         add_bad(N, x[0:N], y[0:N])
 
-    check(
-        outer_spec,
-        outer_ok,
-        Proof(lemmas={add_fast: Lemma(add_spec, Proof({0: Write(0, (Var("i"),))}))}),
-    )
+    inner = Lemma(add_spec, Proof({0: Write(0, (Var("i"),))}))
+    outer = {0: Write(0, (Var("i_0"),))}
+    check(outer_spec, outer_ok, Proof(outer, {add_fast: inner}))
     with pytest.raises(ValueError):
-        check(
-            outer_spec,
-            outer_bad,
-            Proof(lemmas={add_bad: Lemma(add_spec, Proof({0: Write(0, (Var("i"),))}))}),
-        )
+        check(outer_spec, outer_bad, Proof(outer, {add_bad: inner}))
+
+
+def test_packed_product():
+    @proc
+    def spec(N: int, a: buf, b: buf, y: buf):
+        a = view(a, (N,), f32)
+        b = view(b, (N,), f32)
+        y = view(y, (1,), f32)
+        for i in range(N):
+            y[0] += a[i] * b[i]
+
+    @proc
+    def impl(N: int, a: buf, b: buf, y: buf):
+        a = view(a, (N,), f32)
+        b = view(b, (N,), f32)
+        y = view(y, (1,), f32)
+        packed = alloc(((N + 3) // 4, 4), f32)
+        tmp = alloc((1,), f32)
+        for i in range(4 * ((N + 3) // 4)):
+            if i < N:
+                tmp[0] = a[i]
+            else:
+                tmp[0] = 0.0
+            packed[i // 4, i % 4] = tmp[0]
+        for i in range(N):
+            tmp[0] = packed[i // 4, i % 4] * b[i]
+            y[0] += tmp[0]
+
+    i, n = Var("i"), Var("N")
+    a, b = Input("a", (i,)), Input("b", (i,))
+    zero = App("0.0", ())
+    pack = Branch(Lt(i, n), a, zero)
+    claims = {0: a, 1: zero, 2: pack, 3: App("mul", (a, b)), 4: Write(0, (i,))}
+    check(spec, impl, Proof(claims))
+    for index, wrong in (
+        (0, Input("a", (n,))),
+        (1, App("1.0", ())),
+        (2, Branch(Lt(i, n), a, App("1.0", ()))),
+        (3, App("add", (a, b))),
+        (3, App("mul", (b, a))),
+        (4, Write(0, (n,))),
+    ):
+        with pytest.raises(ValueError):
+            check(spec, impl, Proof({**claims, index: wrong}))
+    del claims[3]
+    with pytest.raises(ValueError):
+        check(spec, impl, Proof(claims))

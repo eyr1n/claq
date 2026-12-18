@@ -12,11 +12,12 @@ description: Write, verify, and compile programs to C with claq. Use when transf
 ```python
 from claq.check import Lemma, Proof, check
 from claq.codegen import compile
-from claq.dataflow import Input, Write, flatten
+from claq.dataflow import flatten
 from claq.frontend import alloc, buf, instr, parallel, proc, strided, view
 from claq.frontend import f32, f64, i8, i16, i32, i64, u8, u16, u32, u64
 from claq.frontend import exp, pow, select, sqrt
 from claq.ir import Add, And, Div, Eq, Le, Lit, Lt, Mod, Mul, Or, Sub, Var
+from claq.ir import App, Branch, Input, Write
 from claq.memory import CMemory, CMemoryHeap, CMemoryStack, Memory
 ```
 
@@ -30,8 +31,8 @@ from claq.memory import CMemory, CMemoryHeap, CMemoryStack, Memory
    for n, s in enumerate(flat.stmts):
        print(n, [v for v, _, _ in s.loops], s.stmt.buf)
    ```
-4. Write `Proof(claims, lemmas)` only for cyclic writes (such as reductions). Non-cyclic writes (packing, loads, broadcasts, stores) are unfolded automatically.
-   - `claims` maps a flattened `impl` statement index `n` to `Write(spec_stmt, at)`, `Input(buf_name, idxs)`, or conditional cases `((cond, target), ..., (None, target))` (the `None` default case must be last).
+4. Write `Proof(claims, lemmas)` with a prophecy for every flattened write in `impl`.
+   - `claims` maps each statement index to `Write(spec_stmt, at)`, `Input(buf_name, idxs)`, `App(op, args)`, or `Branch(cond, then, orelse)`.
    - Expressions in `at`, `idxs`, and `cond` use `claq.ir` constructors (`Var`, `Lit`, `Add`, `Sub`, `Mul(c, x)`, `Div(x, d)`, `Mod(x, d)`, `Eq`, `Lt`, `Le`, `And`, `Or`) over the flattened `impl` loop variables and size parameters.
    - `lemmas` maps `{impl_callee: Lemma(spec_callee, sub_proof)}`.
 5. Verify with `check(P, Q, proof)` and generate C code with `c, h = compile(Q, "fn_name")` (or `compile(Q)` to use `Q.name`).
